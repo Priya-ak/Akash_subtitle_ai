@@ -8,3 +8,5 @@ python-dotenv
 ffmpeg-python
 vosk
 openai
+transformers
+huggingface_hub

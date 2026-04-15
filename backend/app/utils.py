@@ -1,38 +1,40 @@
-import os, tempfile, requests, wave, json, base64, subprocess
-import fasttext
-from transformers import AutoTokenizer, AutoModelForSeq2SeqLM
-from app.srt_utils import generate_srt
-from dotenv import load_dotenv
 import os
+import tempfile
+import subprocess
+import wave
+import json
+import requests
+import fasttext
+from dotenv import load_dotenv
+from transformers import AutoTokenizer, AutoModelForSeq2SeqLM
 
-load_dotenv()
-
-# OPTIONAL (safe import)
+# OPTIONAL
 try:
     import whisper
 except:
     whisper = None
 
-try:
-    from vosk import Model, KaldiRecognizer
-except:
-    Model = None
-    KaldiRecognizer = None
-
 # --- ENV ---
+load_dotenv()
+
 ELEVEN_KEY = os.environ.get("ELEVENLABS_API_KEY")
 ELEVEN_VOICE = os.environ.get("ELEVENLABS_VOICE_ID")
-VOSK_MODEL_PATH = os.environ.get("VOSK_MODEL_PATH")
 
-# --- LOAD MODELS ONCE ---
+# --- LOAD MODELS ---
 FASTTEXT_MODEL = fasttext.load_model("models/fasttext/lid.176.ftz")
 
-tokenizer = AutoTokenizer.from_pretrained("facebook/nllb-200-distilled-600M")
-translation_model = AutoModelForSeq2SeqLM.from_pretrained("facebook/nllb-200-distilled-600M")
+from app.hf_utils import load_model_and_tokenizer
 
-VOSK_MODEL = None
+HF_CACHE_DIR = os.environ.get("HF_CACHE_DIR", "models/hf_cache")
 
-# --- LANGUAGE MAP (IMPORTANT) ---
+tokenizer, translation_model = load_model_and_tokenizer(
+    "facebook/nllb-200-distilled-600M",
+    cache_dir=HF_CACHE_DIR,
+    retries=3,
+    delay=5,
+)
+
+# --- LANGUAGE MAP ---
 LANG_MAP = {
     "en": "eng_Latn",
     "hi": "hin_Deva",
@@ -47,15 +49,34 @@ LANG_MAP = {
     "ja": "jpn_Jpan"
 }
 
+# --- AUDIO CONVERT ---
+def convert_to_wav(path: str) -> str:
+    out = tempfile.NamedTemporaryFile(delete=False, suffix=".wav").name
+
+    command = [
+        "ffmpeg",
+        "-y",
+        "-i", path,
+        "-ac", "1",
+        "-ar", "16000",
+        "-vn",
+        out
+    ]
+
+    subprocess.run(command, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+    print("Audio converted:", out)
+    print("Audio size:", os.path.getsize(out))
+
+    return out
+
 # --- DETECT LANGUAGE ---
 def detect_language(text: str) -> str:
     try:
-        text = text.strip().lower()[:500]
-        pred = FASTTEXT_MODEL.predict(text)
-        lang = pred[0][0].replace("__label__", "")
-        return lang
+        pred = FASTTEXT_MODEL.predict(text[:500])
+        return pred[0][0].replace("__label__", "")
     except:
-        return "unknown"
+        return "en"
 
 # --- TRANSLATE ---
 def translate_text(text: str, src: str, tgt: str) -> str:
@@ -79,17 +100,7 @@ def translate_text(text: str, src: str, tgt: str) -> str:
         print("Translation error:", e)
         return text
 
-# --- AUDIO CONVERT ---
-def convert_to_wav(path: str) -> str:
-    out = tempfile.NamedTemporaryFile(delete=False, suffix=".wav").name
-    subprocess.run(
-        ["ffmpeg", "-y", "-i", path, "-ac", "1", "-ar", "16000", out],
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL
-    )
-    return out
-
-# --- TRANSCRIBE ---
+# --- SRT GENERATOR ---
 def generate_srt(segments):
     def format_time(seconds):
         h = int(seconds // 3600)
@@ -108,53 +119,41 @@ def generate_srt(segments):
         srt += f"{i+1}\n{start} --> {end}\n{text}\n\n"
 
     return srt
+
+# --- MAIN TRANSCRIBE FUNCTION ---
 def transcribe_file(path: str, target_language: str = "en") -> dict:
     try:
+        # Step 1: Convert video → audio
         wav = convert_to_wav(path)
 
         text = ""
         segments = []
 
-        # --- WHISPER ---
+        # Step 2: Whisper (BEST for Tamil)
         if whisper:
             global whisper_model
 
             if "whisper_model" not in globals():
-                whisper_model = whisper.load_model("small")
+                whisper_model = whisper.load_model("medium")  # 🔥 better model
 
             result = whisper_model.transcribe(wav, word_timestamps=True)
+
+            print("DEBUG RESULT:", result)
 
             text = result.get("text", "").strip()
             segments = result.get("segments", [])
 
-        # --- VOSK FALLBACK ---
-        if not text and VOSK_MODEL and KaldiRecognizer:
-            wf = wave.open(wav, "rb")
-            rec = KaldiRecognizer(VOSK_MODEL, wf.getframerate())
-
-            results = []
-            while True:
-                data = wf.readframes(4000)
-                if not data:
-                    break
-                if rec.AcceptWaveform(data):
-                    res = json.loads(rec.Result())
-                    results.append(res.get("text", ""))
-
-            text = " ".join(results).strip()
-
-        # --- CHECK ---
+        # Step 3: Check speech
         if not text or len(text) < 3:
             return {"error": "no_speech_detected"}
 
-        # --- LANGUAGE ---
+        # Step 4: Language detection
         src = detect_language(text)
 
-        # --- TRANSLATE ---
-        # --- TRANSLATE FULL TEXT (keep your logic) ---
+        # Step 5: Translate full text
         translated = translate_text(text, src, target_language)
 
-        # --- 🔥 NEW: TRANSLATE EACH SEGMENT ---
+        # Step 6: Translate segments
         translated_segments = []
 
         for seg in segments:
@@ -172,21 +171,32 @@ def transcribe_file(path: str, target_language: str = "en") -> dict:
                 "translated": translated_text
             })
 
-        # --- GENERATE SRT (use original segments) ---
-        srt = generate_srt(segments)
+        # Step 7: Generate SRT
+        translated_for_srt = []
+
+        for seg in translated_segments:
+            translated_for_srt.append({
+                "start": seg["start"],
+                "end": seg["end"],
+                "text": seg["translated"]   # 🔥 IMPORTANT
+            })
+
+        srt = generate_srt(translated_for_srt)
+
         return {
             "sourceLanguage": src,
             "transcription": text,
-            "translation": translated,   # keep (optional)
-            "segments": translated_segments,  # 🔥 important change
+            "translation": translated,
+            "segments": translated_segments,
             "srt": srt
         }
 
     except Exception as e:
+        print("ERROR:", e)
         return {"error": str(e)}
-    
+
 # --- TTS ---
-def tts_generate(text: str) -> str:
+def tts_generate(text: str):
     if not ELEVEN_KEY or not ELEVEN_VOICE:
         return None
 
@@ -201,28 +211,23 @@ def tts_generate(text: str) -> str:
 
         payload = {
             "text": text,
-            "voice_settings": {"stability": 0.5, "similarity_boost": 0.75}
+            "voice_settings": {
+                "stability": 0.5,
+                "similarity_boost": 0.75
+            }
         }
 
         r = requests.post(url, headers=headers, json=payload)
 
-        print("STATUS:", r.status_code)
-        print("RESPONSE:", r.text)
-
         if r.status_code == 200:
-            import os, uuid
+            os.makedirs("generated_audio", exist_ok=True)
 
-            OUTPUT_DIR = "generated_audio"
-            os.makedirs(OUTPUT_DIR, exist_ok=True)
+            file_path = f"generated_audio/{os.urandom(8).hex()}.mp3"
 
-            filename = f"{uuid.uuid4()}.mp3"
-            out = os.path.join(OUTPUT_DIR, filename)
+            with open(file_path, "wb") as f:
+                f.write(r.content)
 
-            with open(out, "wb") as f:
-                for chunk in r.iter_content(8192):
-                    f.write(chunk)
-
-            return out, filename
+            return file_path
 
     except Exception as e:
         print("TTS error:", e)

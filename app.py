@@ -275,4 +275,8 @@ if menu == "🎬 Video / Audio":
                 </script>
                 """, height=300)
 
-            st.download_button("⬇ Download SRT", srt)
+            st.download_button(
+                "Download Subtitle",
+                data=srt,
+                file_name="subtitle.srt"
+            )
